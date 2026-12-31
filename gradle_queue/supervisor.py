@@ -13,9 +13,9 @@ import subprocess
 import sys
 import time
 import traceback
-from typing import Callable, Dict, List, Optional
+from typing import IO, Callable, Dict, List, Optional
 
-from . import jvms, metrics, procs
+from . import command, jvms, metrics, procs, windows
 from .budget import Run
 from .config import Config, ConfigError
 from .decide import (
@@ -133,6 +133,8 @@ class Supervisor:
         self.stop_reason = ""  # why the job is to be cancelled
         self.known: List[procs.Proc] = []
         self.group = 0  # the process group of the command
+        self.job_object = 0  # on Windows: what holds the processes of the command together
+        self.suspended: procs.Asleep = set()  # on Windows: the processes that this supervisor has suspended
         self.asleep = False  # its processes are stopped, or some of them
         self.trouble = ""
         self.ran = 0.0  # seconds, without pauses
@@ -144,11 +146,13 @@ class Supervisor:
         self.full_budget, self.full_seconds, self.full_load = 0, 0.0, 0.0
 
     def main(self) -> None:
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(sig, self._on_signal)
-        # Whoever ran gradleq may ignore or block these; the exit code of the build depends on the first.
-        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-        signal.pthread_sigmask(signal.SIG_SETMASK, ())
+        for name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK"):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), self._on_signal)
+        if sys.platform != "win32":
+            # Whoever ran gradleq may ignore or block these; the exit code of the build depends on the first.
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            signal.pthread_sigmask(signal.SIG_SETMASK, ())
         self.job["supervisor"] = os.getpid()
         self.store.save(self.job)
         try:
@@ -253,10 +257,12 @@ class Supervisor:
         env = job_environment(dict(os.environ), self.token, kotlin_dir, self.config.workers_max)
         try:
             with open(self.store.path(self.id, "output.log"), "ab") as log:
-                self.child = subprocess.Popen(self.job["command"], cwd=self.job["cwd"], env=env, stdin=subprocess.DEVNULL,
-                                              stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                self.child = self._start(env, log)
         except OSError as e:
             self._finish(FAILED, f"could not start {self.job['command'][0]}: {e.strerror}", NOT_FOUND)
+            return
+        except command.CannotStart as e:
+            self._finish(FAILED, str(e), NOT_FOUND)
             return
         self.group = self.child.pid
         self._guarded(self._look)  # at once: a crash from here on must not lose the build
@@ -306,6 +312,30 @@ class Supervisor:
         else:
             self._finish(FAILED, f"exit code {code}", code)
 
+    def _start(self, env: Dict[str, str], log: IO[bytes]) -> subprocess.Popen:
+        what = command.resolve(self.job["command"], self.job["cwd"], env)
+        if sys.platform != "win32":
+            return subprocess.Popen(what, cwd=self.job["cwd"], env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+        # It starts suspended and runs only inside its job object, so nothing it starts is outside of it.
+        child = subprocess.Popen(what, cwd=self.job["cwd"], env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                 stderr=subprocess.STDOUT, creationflags=windows.SUSPENDED)
+        try:
+            self.job_object = windows.create_job(procs.job_name(self.token))
+            windows.assign(self.job_object, windows.handle_of(child))
+        except OSError:
+            child.kill()
+            raise
+        windows.resume_handle(windows.handle_of(child))
+        return child
+
+    def _others(self) -> List[int]:
+        """On Windows: the supervisors of the other jobs. One that was started inside this build and could not
+        leave its job object is not a process of this build."""
+        if sys.platform != "win32":
+            return []
+        return [r["supervisor"] for r in self.store.active() if r["id"] != self.id and r["supervisor"]]
+
     def _has_printed(self) -> bool:
         """Since the last call. When nobody can tell, yes: it must not end a build."""
         try:
@@ -336,20 +366,23 @@ class Supervisor:
     def _put_to_sleep(self) -> None:
         """Only with the lock held: a process of the build may be a gradleq that holds it itself, and a
         stopped process never gives it back."""
-        self._remember(procs.pause(self.token, self.known, self.config.keep_processes, self.group))
+        self._remember(procs.pause(self.token, self.known, self.config.keep_processes, self.group, self.job_object,
+                                   self._others(), self.suspended))
 
     def _wake_for_a_moment(self) -> None:
-        procs.send(self.known, signal.SIGCONT)
+        procs.wake(self.known, self.suspended)
         time.sleep(_WAKE_SECONDS)
         with self.store.lock():
             self._put_to_sleep()
 
     def _wake_up(self) -> None:
-        self._remember(procs.resume(self.token, self.known, self.config.keep_processes, self.group))
+        self._remember(procs.resume(self.token, self.known, self.config.keep_processes, self.group, self.job_object,
+                                    self._others(), self.suspended))
         self.asleep = False
 
     def _look(self) -> None:
-        self._remember(procs.members(self.token, self.known, self.config.keep_processes, self.group))
+        self._remember(procs.members(self.token, self.known, self.config.keep_processes, self.group, self.job_object,
+                                     self._others()))
 
     def _remember(self, found: List[procs.Proc]) -> None:
         """Written down, so that whoever closes the job after a crash finds the orphans too."""
@@ -380,17 +413,28 @@ class Supervisor:
             time.sleep(1)
         # The next one who looks at the queue closes the job. Its processes end now.
         if self.child is not None and self.child.poll() is None:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(self.group, signal.SIGKILL)
+            if sys.platform == "win32":
+                windows.terminate_job(self.job_object)
+            else:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(self.group, signal.SIGKILL)
 
     def _close(self, state: str, reason: str, exit_code: Optional[int]) -> None:
         if self.child is not None:
-            left = procs.stop(self.token, self.known, self.config.keep_processes, GRACE_SECONDS, self.group)
+            left = procs.stop(self.token, self.known, self.config.keep_processes, GRACE_SECONDS, self.group,
+                              self.job_object, self._others())
             if left:
                 reason = f"{reason}; could not stop {', '.join(f'{p.name} ({p.pid})' for p in left)}".lstrip("; ")
             with contextlib.suppress(subprocess.TimeoutExpired):
                 self.child.wait(timeout=5)
             self.group = 0
+            if sys.platform == "win32" and self.job_object:
+                # The kernel ends whatever is in the job object when this process ends. What was left alone
+                # on purpose, adb for one, is to go on.
+                if not left:
+                    windows.keep_alive_on_close(self.job_object)
+                windows.close_handle(self.job_object)
+                self.job_object = 0
         with self.store.lock():
             self.store.close(self.job, state, reason, exit_code)
             if self.job["started"] and not self.job["service"]:

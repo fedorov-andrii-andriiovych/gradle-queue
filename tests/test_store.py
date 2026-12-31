@@ -11,7 +11,7 @@ from gradle_queue.config import Config
 from gradle_queue.decide import CANCELLED, SUCCEEDED
 from gradle_queue.store import Store, new_record
 
-from .harness import ROOT
+from .harness import ROOT, posix
 
 
 class StoreTest(unittest.TestCase):
@@ -41,6 +41,7 @@ class StoreTest(unittest.TestCase):
         self.store.close(self.job(started=time.time()), SUCCEEDED, "", 0)
         self.assertFalse(self.averaged())
 
+    @unittest.skipUnless(hasattr(signal, "SIGTSTP"), "Windows has no Ctrl+Z")
     def test_ctrl_z_waits_until_the_lock_is_given_back(self):
         code = ("import sys, time; sys.path.insert(0, sys.argv[1])\n"
                 "from gradle_queue.store import Store\n"
@@ -70,6 +71,14 @@ class ProjectDirTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = os.path.realpath(tmp.name)
+
+    @posix
+    def test_a_batch_file_does_not_make_a_project_where_nothing_runs_it(self):
+        inner = os.path.join(self.tmp, "outer", "inner")
+        os.makedirs(inner)
+        open(os.path.join(self.tmp, "outer", "gradlew.bat"), "w").close()
+        open(os.path.join(inner, "settings.gradle.kts"), "w").close()
+        self.assertEqual(cli.project_dir(inner, ["./gradlew"]), os.path.realpath(inner))
 
     def test_the_case_of_the_letters_does_not_make_another_directory(self):
         os.mkdir(os.path.join(self.tmp, "Shop"))

@@ -24,7 +24,7 @@ class EndTest(QueueCase):
         a = self.project("a")
         # A child in a session of its own, with an empty environment, that ignores SIGTERM.
         child = "import signal, time; signal.signal(15, signal.SIG_IGN); time.sleep(120)"
-        code = (f"import subprocess, sys, time; c = subprocess.Popen([sys.executable, '-c', {child!r}], env={{}}, "
+        code = (f"import subprocess, sys, time; c = subprocess.Popen([sys.executable, '-c', {child!r}], env={BARE}, "
                 "start_new_session=True); print('child', c.pid, flush=True); time.sleep(120)")
         i = self.submit(a, sys.executable, "-c", code)
         self.until(lambda: "child" in self.gradleq("log", str(i)).stdout, "the child")
@@ -33,8 +33,7 @@ class EndTest(QueueCase):
         self.assertEqual(self.gradleq("cancel", str(i)).returncode, 0)
         job = self.job(i)
         self.assertEqual((job["state"], job["exit_code"]), ("cancelled", None))
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pid, 0)
+        self.assertFalse(runs(pid))
         self.assertEqual(self.gradleq("run", "--", "./gradlew", "0", cwd=a).returncode, 0)
 
     def test_cancelling_twice_or_too_late_is_harmless(self):
@@ -48,7 +47,7 @@ class EndTest(QueueCase):
     def test_interrupting_run_cancels_its_job(self):
         c = self.client(self.project("a"), "./gradlew", "60")
         self.until_state(1, "running")
-        c.send_signal(signal.SIGTERM)
+        interrupt(c)
         self.assertEqual(c.wait(timeout=15), 130)
         self.assertEqual(self.state(1), "cancelled")
         self.assertEqual(self.living(1), [])
@@ -67,7 +66,7 @@ class EndTest(QueueCase):
         self.until_state(i, "running")
         self.load(99)
         self.until_state(i, "paused")
-        os.kill(self.supervisor_pid(i), signal.SIGKILL)
+        kill(self.supervisor_pid(i))
         self.load(10)
         nxt = self.submit(a, "./gradlew", "0")
         self.until_state(nxt, "succeeded")
@@ -81,9 +80,10 @@ class EndTest(QueueCase):
         i = self.submit(a, "./gradlew", "60")
         self.until_state(i, "running")
         # What a power cut leaves: no process at all, and readings of the other boot.
-        os.kill(self.supervisor_pid(i), signal.SIGKILL)
+        kill(self.supervisor_pid(i))
         for p in self.living(i):
-            os.kill(p.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):  # Windows has ended it with its supervisor
+                kill(p.pid)
         path = os.path.join(self.home, "state", "load.json")
         with open(path) as f:
             data = json.load(f)
@@ -97,8 +97,7 @@ class EndTest(QueueCase):
                 "start_new_session=True, stdout=subprocess.DEVNULL); print('left', c.pid)")
         r = self.gradleq("run", "--", sys.executable, "-c", code, cwd=self.project("a"))
         self.assertEqual(r.returncode, 0)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(int(r.stdout.split("left ")[1]), 0)
+        self.assertFalse(runs(int(r.stdout.split("left ")[1])))
 
     def test_the_time_limit(self):
         i = self.submit(self.project("a"), "./gradlew", "60", options=["--limit", "0.03"])
@@ -142,6 +141,7 @@ class EndTest(QueueCase):
                     return True
         return False
 
+    @posix
     def test_a_script_of_system_programs_can_be_cancelled(self):
         a = self.project("a")
         first = self.submit(a, "/bin/sh", "-c", "sleep 61.371; sleep 61.372")
@@ -152,11 +152,13 @@ class EndTest(QueueCase):
         self.assertEqual(self.state(first), "cancelled")
         self.assertFalse(self.sleeping("61.371") or self.sleeping("61.372"))
 
+    @posix
     def test_what_a_script_of_system_programs_leaves_behind_is_stopped(self):
         job = self.submit(self.project("a"), "/bin/sh", "-c", "sleep 61.373 & exit 0")
         self.until_state(job, "succeeded")
         self.assertFalse(self.sleeping("61.373"))
 
+    @posix
     def test_a_script_of_system_programs_ends_with_its_supervisor(self):
         a = self.project("a")
         job = self.submit(a, "/bin/sh", "-c", "sleep 61.374; sleep 61.375")
@@ -188,6 +190,7 @@ class EndTest(QueueCase):
         self.assertEqual(self.events(), ["start a", "end a"])
         os.rmdir(load)
 
+    @posix
     def test_the_exit_code_when_the_caller_ignores_its_children(self):
         p = subprocess.run([sys.executable, GRADLEQ, "run", "--", "./gradlew", "0", "7"], cwd=self.project("a"),
                            env=self.env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,

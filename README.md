@@ -19,8 +19,8 @@ With `gradle-queue` an agent runs `gradleq run -- ./gradlew test` instead of `./
 - **Agents cannot forget it.** A Gradle init script stops a build that an agent starts past the queue and
   prints the right command. Builds from your IDE and your terminal are not touched.
 
-It needs macOS or Linux, Python 3.9 or newer (the one that comes with Apple's Command Line Tools is
-enough) and nothing else. There is no service to run. Windows is not supported.
+It needs macOS, Linux or Windows 10 or newer, Python 3.9 or newer (the one that comes with Apple's Command
+Line Tools is enough) and nothing else. There is no service to run.
 
 ## Install
 
@@ -40,6 +40,21 @@ guard, at their next build.
 
 **Update:** `git -C ~/.local/share/gradle-queue pull`, then the same `setup` again.
 **Remove:** `gradleq setup --remove`. Jobs and settings stay in `~/.gradle-queue`.
+
+### Windows
+
+```powershell
+git clone https://github.com/xelon-ua/gradle-queue.git "$env:LOCALAPPDATA\gradle-queue"
+python "$env:LOCALAPPDATA\gradle-queue\bin\gradleq" setup --agents
+```
+
+Windows starts no program through a link without special rights, so `setup` writes two small launchers
+instead: `%USERPROFILE%\.local\bin\gradleq.cmd` for cmd and PowerShell, and `gradleq` next to it for the shell
+of Git. They name the Python that ran `setup`: after another Python took its place, run `setup` again. The
+rest is the same, with `%USERPROFILE%` for `~`.
+
+An agent runs `gradleq run -- ./gradlew test` on Windows too: next to a `gradlew` the queue starts
+`gradlew.bat`.
 
 ## Use
 
@@ -86,7 +101,8 @@ builds  2 running, budget 2 (starting value)
 
 [gradle-queue-bar](https://github.com/xelon-ua/gradle-queue-bar) is a macOS app that shows the queue in the
 menu bar: the load of the last minutes, the budget, what runs, what waits and why, the output of a job, and a
-button to cancel it. It is a project of its own; the queue works the same without it.
+button to cancel it. [gradle-queue-tray](https://github.com/xelon-ua/gradle-queue-tray) shows
+the same next to the clock of Windows. Each is a project of its own; the queue works the same without them.
 
 Something else can be built on `gradleq watch`, on Linux too. It prints the whole queue as one JSON object per
 line until its reader is gone. It writes nothing and does not take the lock of the queue, so watching never
@@ -118,7 +134,9 @@ while the queue works:
 | `keep_processes` | `adb` | programs shared by the whole computer, never paused or killed with a build |
 
 The load is the higher of CPU use and memory use. Memory is what Activity Monitor calls "Memory Used" on
-macOS, and everything but `MemAvailable` on Linux.
+macOS, and everything but `MemAvailable` on Linux. On Windows it is the higher of two: the physical memory
+in use, and the memory promised to programs (the commit charge) as a share of what Windows can promise. A
+build fails when the second is used up, whatever is left of the first.
 
 ## Good to know
 
@@ -127,6 +145,10 @@ macOS, and everything but `MemAvailable` on Linux.
   paused.
 - Queued builds run without the Gradle daemon, so their memory comes back when they end.
 - The guard is a reminder, not a security boundary.
+- **Windows ends a build at once.** It has no signal that a JVM takes for a request to end, so a cancelled
+  or hung build gets no 10 seconds to clean up.
+- **Windows: no `"` and no `%NAME%` in an argument of `gradlew.bat`.** `cmd.exe` would change such an
+  argument on its way to Gradle, so the job fails with exit code 127 and says which argument it was.
 
 How it works inside, and why: [docs/design.md](docs/design.md).
 
@@ -136,6 +158,8 @@ How it works inside, and why: [docs/design.md](docs/design.md).
 make check                  # lint and all tests, about half a minute
 tests/run.py queue_pause    # the tests with this in their name
 ```
+
+On Windows: `py tests\run.py`, about two minutes. `make lint` checks the types for all three systems.
 
 The tests use a fake `gradlew`, a fake load and a temporary home. Nothing outside of it is touched.
 

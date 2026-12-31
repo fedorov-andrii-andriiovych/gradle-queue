@@ -10,25 +10,29 @@
                            alive (locked by the supervisor), client (locked by an attached `run`),
                            cancel (its presence asks the supervisor to stop)
 
-Locks are flock(2) locks: the kernel drops them when their holder dies, however it dies. A holder that is
-stopped keeps them, so a build is paused only by whoever holds the global lock: it may be using gradleq.
+Locks are flock(2) locks, on Windows files that are open for nobody else: the kernel drops them when their
+holder dies, however it dies. A holder that is stopped keeps them, so a build is paused only by whoever
+holds the global lock: it may be using gradleq.
 """
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
 import random
 import shutil
 import signal
+import subprocess
 import sys
 import time
 from typing import Any, Dict, FrozenSet, Iterator, List, Optional
 
-from . import budget, metrics, procs
+from . import budget, metrics, procs, windows
 from .config import Config, ConfigError
 from .decide import FAILED, FINISHED, QUEUED, Job, Limits, Load
+
+if sys.platform != "win32":
+    import fcntl
 
 Record = Dict[str, Any]
 
@@ -45,27 +49,49 @@ def default_home() -> str:
 
 def take_lock(path: str) -> Optional[int]:
     """Lock a file for as long as the returned descriptor, or a copy of it, is open. None: taken."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
-        return None
-    return fd
+    if sys.platform == "win32":
+        return windows.open_exclusive(path)
+    else:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        return fd
+
+
+def release(lock: int) -> None:
+    if sys.platform == "win32":
+        windows.close_handle(lock)
+    else:
+        os.close(lock)
+
+
+def inherited(lock: int) -> Dict[str, Any]:
+    """How to start a process that keeps the lock: arguments for subprocess.Popen."""
+    if sys.platform == "win32":
+        windows.inheritable(lock)
+        return {"startupinfo": subprocess.STARTUPINFO(lpAttributeList={"handle_list": [lock]})}
+    else:
+        return {"pass_fds": (lock,)}
 
 
 def is_locked(path: str) -> bool:
-    try:
-        fd = os.open(path, os.O_RDWR)
-    except FileNotFoundError:
-        return False
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        return False
-    except BlockingIOError:
-        return True
-    finally:
-        os.close(fd)
+    if sys.platform == "win32":
+        return windows.is_open_exclusive(path)
+    else:
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except FileNotFoundError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
 
 
 class Store:
@@ -98,22 +124,33 @@ class Store:
 
     @contextlib.contextmanager
     def lock(self) -> Iterator[None]:
-        fd = os.open(self._state_path("lock"), os.O_RDWR | os.O_CREAT, 0o600)
-        # Ctrl-Z has to wait: a stopped holder would hold up everybody.
-        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTSTP})
-        try:
-            # Asked for again and again rather than waited for: a waiter that is stopped inside flock(2)
-            # could be handed the lock.
+        if sys.platform == "win32":
             while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                handle = windows.open_exclusive(self._state_path("lock"))
+                if handle is not None:
                     break
-                except BlockingIOError:
-                    time.sleep(random.uniform(0.002, 0.012))
-            yield
-        finally:
-            os.close(fd)
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                time.sleep(random.uniform(0.002, 0.012))
+            try:
+                yield
+            finally:
+                windows.close_handle(handle)
+        else:
+            fd = os.open(self._state_path("lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            # Ctrl-Z has to wait: a stopped holder would hold up everybody.
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTSTP})
+            try:
+                # Asked for again and again rather than waited for: a waiter that is stopped inside flock(2)
+                # could be handed the lock.
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(random.uniform(0.002, 0.012))
+                yield
+            finally:
+                os.close(fd)
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
     # Directories
 
@@ -298,13 +335,43 @@ def write_json(path: str, data: Any) -> None:
     fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
-    os.replace(new, path)
+    _replace(new, path)
+
+
+def _replace(new: str, path: str) -> None:
+    if sys.platform != "win32":
+        os.replace(new, path)
+        return
+    # Windows refuses while a program that does not share the file has it open: a virus scanner, an editor.
+    for delay in (0.01, 0.02, 0.05, 0.1, 0.2, 0.4, 0.8, 1.5):
+        try:
+            windows.replace(new, path)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    windows.replace(new, path)
 
 
 def read_json(path: str) -> Any:
     """None when the file is missing or was torn by a power cut."""
+    if sys.platform == "win32":
+        return _read_json_windows(path)
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
     except (FileNotFoundError, NotADirectoryError, ValueError):
         return None
+
+
+def _read_json_windows(path: str) -> Any:
+    # Shared, so that a reader who is paused with its build keeps nobody from writing.
+    for delay in (0.005, 0.01, 0.02, 0.05, 0.1, 0):
+        try:
+            if sys.platform == "win32":
+                with windows.open_shared(path) as f:
+                    return json.load(f)
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            return None
+        except PermissionError:  # a virus scanner has it
+            time.sleep(delay)
+    return None

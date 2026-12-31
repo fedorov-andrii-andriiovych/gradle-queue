@@ -1,8 +1,9 @@
 """`gradleq watch`: what a user interface reads. It shows everything and changes nothing."""
 
-import fcntl
 import queue
 import threading
+
+from gradle_queue.store import Store
 
 from .harness import *
 
@@ -102,8 +103,7 @@ class WatchTest(QueueCase):
         self.until_state(i, "succeeded")
         time.sleep(0.5)
         before = self.files()
-        with open(os.path.join(self.home, "state", "lock")) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with Store(self.home).lock():
             p = self.watch()
             for _ in range(4):
                 self.line(p)
@@ -132,7 +132,7 @@ class WatchTest(QueueCase):
         self.until_state(i, "running")
         p = self.watch()
         self.assertFalse(self.line(p)["jobs"][0]["lost"])
-        os.kill(self.supervisor_pid(i), signal.SIGKILL)
+        kill(self.supervisor_pid(i))
         self.line(p, lambda x: x["jobs"][0]["lost"])
         with open(os.path.join(self.home, "state", "jobs", f"{i:06d}", "job.json")) as f:
             self.assertEqual(json.load(f)["state"], "running")
