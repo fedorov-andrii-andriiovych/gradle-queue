@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 
+WINDOWS = sys.platform == "win32"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GRADLEQ = os.path.join(ROOT, "bin", "gradleq")
 
@@ -18,7 +19,7 @@ GRADLEW = """#!{python}
 import os, sys, time
 name = os.path.basename(os.getcwd())
 def note(what):
-    with open(os.path.join(os.path.dirname(os.getcwd()), "events"), "a") as f:
+    with open(os.path.join(os.path.dirname(os.getcwd()), "events"), "a", encoding="utf-8") as f:
         f.write("%s %s\\n" % (what, name))
 note("start")
 print("> Task :fake", flush=True)
@@ -30,6 +31,63 @@ while time.monotonic() < end:
 note("end")
 sys.exit(int(sys.argv[2]) if len(sys.argv) > 2 else 0)
 """
+
+
+# For a child: an empty environment, but for what a program of Windows needs to start at all.
+BARE = "{k: v for k, v in __import__('os').environ.items() if k.upper() == 'SYSTEMROOT'}"
+posix = unittest.skipIf(WINDOWS, "Windows has no signals, no process groups and no /bin/sh")
+
+
+def replace(new, path):
+    """os.replace, also while a supervisor reads the file."""
+    if WINDOWS:
+        from gradle_queue import windows
+        windows.replace(new, path)
+    else:
+        os.replace(new, path)
+
+
+def kill(pid):
+    """Without a chance to clean up."""
+    os.kill(pid, signal.SIGTERM if WINDOWS else signal.SIGKILL)
+
+
+def interrupt(p):
+    """What Ctrl+C in a terminal does, or a `kill`."""
+    p.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGTERM)
+
+
+def runs(pid):
+    if WINDOWS:
+        from gradle_queue import windows
+        handle = windows.open_process(pid)
+        if handle is None:
+            return False
+        try:
+            return windows.is_alive(handle)
+        finally:
+            windows.close_handle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def program(path, sh, py):
+    """A program for a test: a script for sh, and on Windows a batch file that runs the Python code `py`
+    with the same arguments. Returns the file to start."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if not WINDOWS:
+        with open(path, "w") as f:
+            f.write(f"#!/bin/sh\n{sh}\n")
+        os.chmod(path, 0o755)
+        return path
+    with open(path + ".py", "w") as f:
+        f.write(f"import os, subprocess, sys, time\nsys.stdout.reconfigure(newline='\\n')\n{py}\n")
+    with open(path + ".cmd", "w") as f:
+        f.write(f'@"{sys.executable}" "%~dpn0.py" %*\n')
+    return path + ".cmd"
 
 
 class QueueCase(unittest.TestCase):
@@ -55,7 +113,7 @@ class QueueCase(unittest.TestCase):
     def load(self, cpu, mem=20, battery=False):
         with open(self.load_file + ".new", "w") as f:
             f.write(f"{cpu} {mem}{' battery' if battery else ''}\n")
-        os.replace(self.load_file + ".new", self.load_file)
+        replace(self.load_file + ".new", self.load_file)
 
     def stop_everything(self):
         ids = [str(j["id"]) for j in self.jobs()]
@@ -65,6 +123,16 @@ class QueueCase(unittest.TestCase):
             if p.poll() is None:
                 p.kill()
             p.communicate()
+        if WINDOWS:
+            self.until_the_supervisors_are_gone()
+
+    def until_the_supervisors_are_gone(self):
+        """Windows deletes no file that a process has open, and a supervisor has some for a moment after its job."""
+        from gradle_queue.store import is_locked
+        jobs = os.path.join(self.home, "state", "jobs")
+        end = time.monotonic() + 15
+        while time.monotonic() < end and any(is_locked(os.path.join(jobs, job, "alive")) for job in os.listdir(jobs)):
+            time.sleep(0.05)
 
     def project(self, name):
         path = os.path.join(self.tmp, name)
@@ -73,6 +141,9 @@ class QueueCase(unittest.TestCase):
         with open(gradlew, "w") as f:
             f.write(GRADLEW.format(python=sys.executable))
         os.chmod(gradlew, 0o755)
+        if WINDOWS:
+            with open(gradlew + ".bat", "w") as f:
+                f.write(f'@"{sys.executable}" "%~dp0gradlew" %*\n')
         return path
 
     def env(self, **extra):
@@ -81,7 +152,7 @@ class QueueCase(unittest.TestCase):
 
     def gradleq(self, *args, cwd=None, check=False, **env):
         r = subprocess.run([sys.executable, GRADLEQ, *args], cwd=cwd or self.tmp, env=self.env(**env),
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, encoding="utf-8" if WINDOWS else None, timeout=60)
         if check and r.returncode != 0:
             self.fail(f"gradleq {args}: {r.returncode}\n{r.stdout}{r.stderr}")
         return r
@@ -92,8 +163,10 @@ class QueueCase(unittest.TestCase):
 
     def client(self, project, *command, options=(), **env):
         """`gradleq run` in the background."""
+        # A group of its own, as a terminal of Windows makes one for each command: for `interrupt`.
         p = subprocess.Popen([sys.executable, GRADLEQ, "run", *options, "--", *command], cwd=project,
-                             env=self.env(**env), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                             env=self.env(**env), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0)
         self.clients.append(p)
         return p
 
@@ -110,7 +183,7 @@ class QueueCase(unittest.TestCase):
 
     def events(self):
         try:
-            with open(os.path.join(self.tmp, "events")) as f:
+            with open(os.path.join(self.tmp, "events"), encoding="utf-8") as f:
                 return f.read().splitlines()
         except FileNotFoundError:
             return []
@@ -139,4 +212,5 @@ class QueueCase(unittest.TestCase):
         return procs.members(token, (), ())
 
 
-__all__ = ["QueueCase", "GRADLEQ", "ROOT", "json", "os", "re", "signal", "subprocess", "sys", "time", "unittest"]
+__all__ = ["QueueCase", "GRADLEQ", "ROOT", "WINDOWS", "BARE", "program", "posix", "kill", "interrupt", "runs",
+           "json", "os", "re", "signal", "subprocess", "sys", "time", "unittest"]

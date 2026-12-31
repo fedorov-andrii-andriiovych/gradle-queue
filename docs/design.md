@@ -124,6 +124,30 @@ A build gets the environment `gradleq` was called with. `/usr/bin/python3` of ma
 macOS SDK to it (`SDKROOT`, `CPATH`, `LIBRARY_PATH`); they are taken out again, because a build for iOS would
 trip over them.
 
+### Windows
+
+Windows has no `flock`, no signals, no process groups and no `/proc`. What gradleq needs from them it gets
+another way, in `gradle_queue/windows.py`; the queue, its decisions and its files are the same.
+
+| Elsewhere | On Windows |
+|---|---|
+| `flock`: the kernel drops the lock when its holder dies | a file opened for nobody else; the kernel closes it with its holder. A supervisor is born with its lock: the handle is on the list of handles it inherits |
+| The processes of a build: token, descendants, process groups | a job object per build, named after the token of the job. The command starts suspended, is put into the job object and only then runs, so nothing it starts is outside. Whoever looks from outside opens the job object by its name |
+| `SIGSTOP`, `SIGCONT` | `NtSuspendProcess`, `NtResumeProcess` for every process. Windows counts how often a process was suspended, so the supervisor notes whom it suspended and suspends nobody twice |
+| `SIGTERM`, 10 seconds, `SIGKILL` | `TerminateProcess` at once: nothing that could be sent would be taken by a JVM for a request to end |
+| A killed supervisor leaves the build to whoever looks next | the job object is closed with the supervisor, and the kernel ends what is in it. After a build that ended by itself the supervisor first lets `adb` and its like outlive the job object |
+| A supervisor in a session of its own | a process without a window, in a group of its own, outside of the job object of whoever started it: the shell of an agent ends everything in its own job object when a command is over. Where that is not allowed, `gradleq` says so and the job lives as long as that shell |
+| `exec` of the command of a job inside a job | Windows has none: `gradleq run` starts the command, keeps the lock of the directory and waits |
+| `./gradlew` is a script | `gradlew.bat` next to it, through `cmd.exe /d /s /c`. An argument with a `"` or a `%NAME%` cannot be passed unchanged and is refused with exit code 127. A script that starts with `#!` is run by the `sh` on `PATH` |
+| A killed `gradleq run` loses its lock | the same, and more: whoever ends a command may end only its launcher (`gradleq.cmd`, a shell). So `gradleq run` watches the process that started it and cancels its job when that is gone |
+| A state file is replaced while somebody reads it | the same with a rename that has the meaning of POSIX, and readers that share the file. A reader that is suspended together with its build keeps nobody from writing |
+| `host_statistics`, `/proc/stat`, `/proc/meminfo` | `GetSystemTimes` and `GlobalMemoryStatusEx`; memory is the higher of the physical memory in use and the commit charge |
+| A clock that stands still during sleep | `QueryUnbiasedInterruptTime` |
+| `~/.local/bin/gradleq` is a link | two launchers, `gradleq.cmd` and `gradleq` for the shell of Git, that name the Python that ran `setup`: a link needs special rights |
+
+A suspended process shows as stopped when every one of its threads waits suspended; that is what
+`gradleq` tells apart a paused build by, from outside.
+
 ### Jobs inside jobs
 
 A `gradleq run` inside a job is part of that job and starts at once: waiting for a turn would never end.

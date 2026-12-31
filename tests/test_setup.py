@@ -1,10 +1,13 @@
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from .harness import GRADLEQ, ROOT
+from gradle_queue import __version__
+
+from .harness import GRADLEQ, ROOT, WINDOWS
 
 
 class SetupTest(unittest.TestCase):
@@ -17,12 +20,13 @@ class SetupTest(unittest.TestCase):
         self.claude = self.path(".claude/CLAUDE.md")
 
     def path(self, *parts):
-        return os.path.join(self.home, *parts)
+        return os.path.normpath(os.path.join(self.home, *parts))
 
     def setup_(self, *args, code=0):
         env = {k: v for k, v in os.environ.items() if not k.startswith("GRADLE")}
-        r = subprocess.run([sys.executable, GRADLEQ, "setup", *args], env={**env, "HOME": self.home},
-                           capture_output=True, text=True)
+        # Windows looks for the home in USERPROFILE.
+        r = subprocess.run([sys.executable, GRADLEQ, "setup", *args],
+                           env={**env, "HOME": self.home, "USERPROFILE": self.home}, capture_output=True, text=True)
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r.stdout + r.stderr
 
@@ -43,7 +47,15 @@ class SetupTest(unittest.TestCase):
 
     def test_installs_the_command_and_the_guard(self):
         self.setup_()
-        self.assertEqual(os.path.realpath(self.link), os.path.join(ROOT, "bin", "gradleq"))
+        if WINDOWS:
+            self.assertFalse(os.path.islink(self.link))
+            for launcher, shell in ((self.link + ".cmd", [os.environ["COMSPEC"], "/d", "/c"]), (self.link, ["sh"])):
+                if shell == ["sh"] and not shutil.which("sh"):
+                    continue
+                r = subprocess.run([*shell, launcher, "--version"], capture_output=True, text=True)
+                self.assertEqual((r.returncode, r.stdout.strip()), (0, __version__), r.stderr)
+        else:
+            self.assertEqual(os.path.realpath(self.link), os.path.join(ROOT, "bin", "gradleq"))
         guard = self.read(self.guard)
         self.assertIn("'CLAUDECODE'", guard)
         self.assertNotIn("@", guard.replace("@Suppress", ""))
@@ -81,10 +93,16 @@ class SetupTest(unittest.TestCase):
         self.assertTrue(text.startswith("a\n\n<!-- gradle-queue:begin") and text.endswith("end -->\n\nb\n"), text)
         self.assertEqual(text.count("gradle-queue:begin"), 1)
 
+    def symlink(self, to, link):
+        try:
+            os.symlink(to, link)
+        except OSError:
+            self.skipTest("this user of Windows may not make links")
+
     def test_a_linked_file_stays_a_link(self):
         self.write(self.path("dotfiles/CLAUDE.md"), "x\n")
         os.mkdir(self.path(".claude"))
-        os.symlink(self.path("dotfiles/CLAUDE.md"), self.claude)
+        self.symlink(self.path("dotfiles/CLAUDE.md"), self.claude)
         self.setup_("--agents")
         self.assertTrue(os.path.islink(self.claude))
         self.assertIn("gradleq", self.read(self.path("dotfiles/CLAUDE.md")))
@@ -146,7 +164,7 @@ class SetupTest(unittest.TestCase):
     def test_a_link_to_an_empty_file_survives(self):
         self.write(self.path("dotfiles/claude.md"), "")
         os.mkdir(self.path(".claude"))
-        os.symlink(self.path("dotfiles/claude.md"), self.claude)
+        self.symlink(self.path("dotfiles/claude.md"), self.claude)
         self.setup_("--agents")
         self.setup_("--remove")
         self.assertTrue(os.path.islink(self.claude))

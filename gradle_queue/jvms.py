@@ -5,11 +5,12 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from typing import IO, BinaryIO, Callable, Dict, Iterable, List, Optional, Tuple
 
-from . import procs
+from . import procs, windows
 
 # A JVM that is stuck may never answer.
 ANSWER_SECONDS = float(os.environ.get("GRADLE_QUEUE_TEST_ANSWER_SECONDS", 30))
@@ -26,7 +27,7 @@ def dump(processes: Iterable[procs.Proc], log: BinaryIO, stop: Callable[[], bool
     """Write the state of every JVM among the processes to the log. All of them are asked at once, so many
     take no longer than one: at most twice ANSWER_SECONDS. `stop`: give up now."""
     asked: Dict[str, List[str]] = {}
-    jvms = [p for p in processes if p.name == "java"]
+    jvms = [p for p in processes if p.name.lower() in ("java", "java.exe", "javaw.exe")]
     for p in jvms:
         who = f"{main_class(procs.arguments(p.pid))} ({p.pid})"
         jcmd = find_jcmd(procs.program(p.pid))
@@ -53,6 +54,11 @@ def find_jcmd(java: str) -> Optional[str]:
     if os.environ.get("JAVA_HOME"):
         homes.append(os.path.join(os.environ["JAVA_HOME"], "bin"))
     for home in homes:
+        if sys.platform == "win32":
+            for end in (".exe", ".cmd", ".bat"):
+                if os.path.isfile(os.path.join(home, "jcmd" + end)):
+                    return os.path.join(home, "jcmd" + end)
+            continue
         path = os.path.join(home, "jcmd")
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
@@ -82,8 +88,7 @@ def _ask(calls: Dict[str, List[str]], stop: Callable[[], bool]) -> Dict[str, Tup
             for who, call in calls.items():
                 out: IO[bytes] = files.enter_context(tempfile.TemporaryFile())
                 try:
-                    running[who] = (subprocess.Popen(call, env=env, stdin=subprocess.DEVNULL, stdout=out,
-                                                     stderr=subprocess.STDOUT, start_new_session=True), out)
+                    running[who] = (_start(call, env, out), out)
                 except OSError as e:
                     results[who] = (True, f"could not start {call[0]}: {e.strerror}\n".encode())
             end = time.monotonic() + ANSWER_SECONDS
@@ -94,14 +99,44 @@ def _ask(calls: Dict[str, List[str]], stop: Callable[[], bool]) -> Dict[str, Tup
             for who, (p, _) in running.items():
                 # Not when it has ended: its number may be used again.
                 if not ended[who]:
-                    # The whole group: jcmd may be a script that starts the real one.
-                    with contextlib.suppress(ProcessLookupError, PermissionError):
-                        os.killpg(p.pid, signal.SIGKILL)
+                    _kill(p)
                     p.wait()
+            if sys.platform == "win32":
+                for job in _jobs.values():
+                    windows.close_handle(job)
+                _jobs.clear()
         for who, (_, out) in running.items():
             out.seek(0)
             results[who] = (ended[who], out.read())
     return results
+
+
+# On Windows: the job object of each jcmd that runs.
+_jobs: Dict[int, int] = {}
+
+
+def _start(call: List[str], env: Dict[str, str], out: IO[bytes]) -> subprocess.Popen:
+    if sys.platform != "win32":
+        return subprocess.Popen(call, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    p = subprocess.Popen(call, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                         creationflags=windows.SUSPENDED)
+    with contextlib.suppress(OSError):
+        _jobs[p.pid] = windows.create_job()
+        windows.assign(_jobs[p.pid], windows.handle_of(p))
+    windows.resume_handle(windows.handle_of(p))
+    return p
+
+
+def _kill(p: subprocess.Popen) -> None:
+    """With whatever it started: jcmd may be a script that starts the real one."""
+    if sys.platform == "win32":
+        if p.pid in _jobs:
+            windows.terminate_job(_jobs[p.pid])
+        p.kill()
+    else:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(p.pid, signal.SIGKILL)
 
 
 def _write(log: BinaryIO, line: str, text: bytes = b"") -> None:

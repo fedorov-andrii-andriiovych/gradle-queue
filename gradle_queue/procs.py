@@ -4,6 +4,8 @@ A Gradle build is a client, a build JVM, a Kotlin daemon, test workers and whate
 in several process groups. A process belongs to a job when the job's token is in its environment, when
 it descends from such a process, or when it shares a process group with one. The environment alone is
 not enough: macOS hides that of system programs, and a task may start a program with an empty one.
+
+On Windows a build runs in a job object, and the job object tells its processes.
 """
 
 import contextlib
@@ -16,7 +18,7 @@ import sys
 import time
 from typing import Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
-from . import metrics
+from . import metrics, windows
 
 TOKEN_ENV = "GRADLE_QUEUE_JOB"
 # In the environment of a supervisor, with the token of its job.
@@ -51,6 +53,9 @@ def table() -> Dict[int, Proc]:
 
 
 def _read_table() -> Dict[int, Proc]:
+    if sys.platform == "win32":
+        return {p.pid: Proc(p.pid, p.ppid, 0, 0, "T" if p.stopped else "", p.start, p.name)
+                for p in windows.process_table().values()}
     return _read_ps() if metrics.MACOS else _read_proc()
 
 
@@ -87,7 +92,19 @@ def _read_ps() -> Dict[int, Proc]:
     return procs
 
 
-if sys.platform == "darwin":
+if sys.platform == "win32":
+    def environment(pid: int) -> List[bytes]:
+        """The environment a process was started with; empty when it cannot be read."""
+        return []
+
+    def arguments(pid: int) -> List[str]:
+        """The command line of a process; empty when it cannot be read."""
+        return windows.command_line(pid)
+
+    def program(pid: int) -> str:
+        """The file a process runs; empty when it cannot be told."""
+        return windows.image_path(pid)
+elif sys.platform == "darwin":
     _libc = ctypes.CDLL(None, use_errno=True)
     _buffer = ctypes.create_string_buffer(1 << 20)  # KERN_ARGMAX
 
@@ -141,11 +158,24 @@ else:
             return ""
 
 
-def members(token: str, known: Iterable[Proc], keep: Iterable[str], group: int = 0) -> List[Proc]:
+def members(token: str, known: Iterable[Proc], keep: Iterable[str], group: int = 0, job: int = 0,
+            apart: Iterable[int] = ()) -> List[Proc]:
     """The living processes of a job. `known` are processes seen before: one of them may have lost its
     parent since. `group` is the process group of the job's command, for whoever can be sure that it is
     still the same one. Left out are programs named in `keep`, the supervisors of other jobs, and
-    whatever those started."""
+    whatever those started.
+
+    On Windows `job` is the job object of the build, for whoever has it, and `apart` are the supervisors of
+    other jobs: one that could not leave the job object is in it."""
+    if sys.platform == "win32":
+        if job:
+            return _members_windows(known, keep, job, apart)
+        opened = windows.open_job(job_name(token))
+        try:
+            return _members_windows(known, keep, opened or 0, apart)
+        finally:
+            if opened:
+                windows.close_handle(opened)
     procs = {pid: p for pid, p in table().items() if p.uid == os.getuid() and pid != os.getpid()}
     mine, supervisor = f"{TOKEN_ENV}={token}".encode(), f"{SUPERVISOR_ENV}=".encode()
     # Linux cuts the name of a process after 15 characters.
@@ -176,44 +206,112 @@ def _spread(procs: Dict[int, Proc], found: Set[int], groups: bool = False, but: 
         found |= more
 
 
+def job_name(token: str) -> str:
+    """On Windows: the name of the job object of a build."""
+    return f"gradle-queue-{token}"
+
+
+def _program(name: str) -> str:
+    """adb.exe is adb."""
+    name = name.lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def _members_windows(known: Iterable[Proc], keep: Iterable[str], job: int, apart: Iterable[int]) -> List[Proc]:
+    procs = {pid: p for pid, p in table().items() if pid != os.getpid()}
+
+    def spread(found: Set[int]) -> None:
+        while True:
+            # Windows keeps the pid of a parent that is gone, and gives it to somebody else: a parent is older.
+            more = {p.pid for p in procs.values() if p.pid not in found and p.ppid in found
+                    and int(procs[p.ppid].start) <= int(p.start)}
+            if not more:
+                return
+            found |= more
+
+    names = {_program(name) for name in keep}
+    left_out = {p.pid for p in procs.values() if _program(p.name) in names} | (set(apart) & set(procs))
+    spread(left_out)
+    found = {k.pid for k in known if k.pid in procs and procs[k.pid].start == k.start}
+    if sys.platform == "win32" and job:
+        found |= set(windows.job_pids(job)) & set(procs)
+    # Without the job object, or after it: what the kernel has not ended yet.
+    spread(found)
+    return [procs[pid] for pid in sorted(found - left_out)]
+
+
 def send(processes: Iterable[Proc], sig: int) -> None:
     for p in processes:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(p.pid, sig)
 
 
-def pause(token: str, known: Iterable[Proc], keep: Iterable[str], group: int = 0) -> List[Proc]:
-    """Stop every process. One may have been started between the look and the signal: look again."""
+Asleep = Set[Tuple[int, str]]
+
+
+def pause(token: str, known: Iterable[Proc], keep: Iterable[str], group: int = 0, job: int = 0,
+          apart: Iterable[int] = (), asleep: Optional[Asleep] = None) -> List[Proc]:
+    """Stop every process. One may have been started between the look and the signal: look again.
+
+    Windows counts how often a process was suspended and does not tell, so `asleep` is the note of whoever
+    pauses: the processes that are suspended already."""
     known = list(known)
+    asleep = set() if asleep is None else asleep
     for _ in range(10):
-        found = members(token, known, keep, group)
-        awake = [p for p in found if not p.stopped]
+        found = members(token, known, keep, group, job, apart)
+        if sys.platform == "win32":
+            awake = [p for p in found if (p.pid, p.start) not in asleep]
+            asleep.update((p.pid, p.start) for p in awake if windows.suspend(p.pid, p.start))
+        else:
+            awake = [p for p in found if not p.stopped]
+            send(awake, signal.SIGSTOP)
         if not awake:
             break
-        send(awake, signal.SIGSTOP)
         time.sleep(0.02)
     return found
 
 
-def resume(token: str, known: Iterable[Proc], keep: Iterable[str], group: int = 0) -> List[Proc]:
-    found = members(token, known, keep, group)
-    send(found, signal.SIGCONT)
+def wake(processes: Iterable[Proc], asleep: Asleep) -> None:
+    """Let what was paused run, for a moment or for good."""
+    if sys.platform == "win32":
+        for pid, start in asleep:
+            windows.resume(pid, start)
+        asleep.clear()
+    else:
+        send(processes, signal.SIGCONT)
+
+
+def resume(token: str, known: Iterable[Proc], keep: Iterable[str], group: int = 0, job: int = 0,
+           apart: Iterable[int] = (), asleep: Optional[Asleep] = None) -> List[Proc]:
+    found = members(token, known, keep, group, job, apart)
+    wake(found, {(p.pid, p.start) for p in found if p.stopped} if asleep is None else asleep)
     return found
 
 
-def stop(token: str, known: Iterable[Proc], keep: Iterable[str], grace: float, group: int = 0) -> List[Proc]:
-    """End every process: ask, wait up to `grace` seconds, then kill. Returns what is still alive."""
+def stop(token: str, known: Iterable[Proc], keep: Iterable[str], grace: float, group: int = 0, job: int = 0,
+         apart: Iterable[int] = ()) -> List[Proc]:
+    """End every process: ask, wait up to `grace` seconds, then kill. Returns what is still alive.
+
+    Windows has nothing to ask a program with that a JVM would take for a request to end: there it is killed."""
     seen = {(p.pid, p.start): p for p in known}
 
     def look() -> List[Proc]:
         nonlocal group
-        found = members(token, seen.values(), keep, group)
+        found = members(token, seen.values(), keep, group, job, apart)
         if all(p.pgid != group for p in found):
             group = 0  # it is empty, so its number may be used again
         seen.update({(p.pid, p.start): p for p in found})
         return found
 
     left = look()
+    if sys.platform == "win32":
+        end = time.monotonic() + _KILL_SECONDS
+        while left and time.monotonic() < end:
+            for p in left:
+                windows.terminate(p.pid, p.start)
+            time.sleep(0.05)
+            left = look()
+        return left
     if grace > 0:
         send(left, signal.SIGTERM)
         send(left, signal.SIGCONT)  # a stopped process gets no SIGTERM

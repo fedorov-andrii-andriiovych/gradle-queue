@@ -24,10 +24,16 @@ class HangTest(QueueCase):
     def log(self, id):
         return self.gradleq("log", str(id)).stdout
 
-    def jdk(self, jcmd):
-        """A `java` that sleeps for a minute, and a script for jcmd next to it."""
+    def jdk(self, jcmd, py):
+        """A `java` that sleeps for a minute, and a script for jcmd next to it; `py` is that script in
+        Python, for Windows."""
         bin = os.path.join(self.tmp, "jdk", "bin")
         os.makedirs(bin)
+        if WINDOWS:
+            java = shutil.copy(os.environ["COMSPEC"], os.path.join(bin, "java.exe"))
+            program(os.path.join(bin, "jcmd"), "", py)
+            code = f"import subprocess; subprocess.run([{java!r}, '/d', '/c', 'ping -n 60 127.0.0.1 >nul & rem'])"
+            return [sys.executable, "-c", code]
         # A copy, because the jcmd next to the real file comes first, and Ubuntu has one in /usr/bin. macOS does not
         # run copies of its programs, and has none in /bin.
         (os.symlink if sys.platform == "darwin" else shutil.copy)("/bin/sh", os.path.join(bin, "java"))
@@ -42,7 +48,8 @@ class HangTest(QueueCase):
         return os.path.join(self.tmp, "jdk")
 
     def test_a_silent_build_is_stopped_with_its_processes(self):
-        c = self.client(self.project("a"), *self.jdk('echo "answer to $2"'), options=SILENT,
+        c = self.client(self.project("a"), *self.jdk('echo "answer to $2"', 'print("answer to", sys.argv[2])'),
+                        options=SILENT,
                         JAVA_HOME=self.java_home())
         out, err = c.communicate(timeout=30)
         self.assertEqual(c.returncode, 124, out + err)
@@ -56,7 +63,7 @@ class HangTest(QueueCase):
         self.assertEqual(self.living(1), [])
 
     def test_a_jvm_that_does_not_answer_does_not_hold_up_the_stop(self):
-        i = self.submit(self.project("a"), *self.jdk("sleep 60"), options=SILENT,
+        i = self.submit(self.project("a"), *self.jdk("sleep 60", "time.sleep(60)"), options=SILENT,
                         JAVA_HOME=self.java_home(), GRADLE_QUEUE_TEST_ANSWER_SECONDS="2")
         self.until_state(i, "failed", seconds=15)
         self.assertEqual(self.job(i)["exit_code"], 124)
@@ -64,7 +71,8 @@ class HangTest(QueueCase):
         self.assertEqual(self.living(i), [])
 
     def test_a_build_can_be_cancelled_during_the_dump(self):
-        i = self.submit(self.project("a"), *self.jdk("sleep 60"), options=SILENT, JAVA_HOME=self.java_home())
+        i = self.submit(self.project("a"), *self.jdk("sleep 60", "time.sleep(60)"), options=SILENT,
+                        JAVA_HOME=self.java_home())
         self.until(lambda: "counts as hung" in self.log(i), "the dump")
         began = time.monotonic()
         self.gradleq("cancel", str(i), check=True)
