@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any, List, NamedTuple, Optional
 
+from . import windows
 from .decide import Load
 
 MACOS = sys.platform == "darwin"
@@ -27,6 +28,8 @@ class Reading(NamedTuple):
 
 def clock() -> float:
     """Seconds since boot that the computer was awake. The same for every process."""
+    if sys.platform == "win32":
+        return windows.awake_seconds()
     if sys.platform == "darwin":
         return time.clock_gettime(time.CLOCK_UPTIME_RAW)
     return time.clock_gettime(time.CLOCK_MONOTONIC)
@@ -84,7 +87,7 @@ def _delta(a: float, b: float) -> float:
 
 # macOS
 
-_libc = ctypes.CDLL(None, use_errno=True)
+_libc: Any = ctypes.CDLL(None, use_errno=True) if sys.platform != "win32" else None
 _host = None
 
 _CPU_LOAD_INFO, _VM_INFO64 = 3, 4
@@ -123,7 +126,8 @@ def _read_macos(now: float) -> Reading:
         raise OSError("host_statistics64(HOST_VM_INFO64) failed")
     # "Memory Used" of Activity Monitor: app memory, wired and compressed.
     used = vm.internal - vm.purgeable + vm.wire + vm.compressor
-    return Reading(now, user + system + nice, idle, 100.0 * used / os.sysconf("SC_PHYS_PAGES"))
+    return Reading(now, user + system + nice, idle,
+                   100.0 * used / os.sysconf("SC_PHYS_PAGES"))  # type: ignore[attr-defined, unused-ignore]
 
 
 # Linux
@@ -138,10 +142,17 @@ def _read_linux(now: float) -> Reading:
 
 
 def read() -> Reading:
+    if sys.platform == "win32":
+        busy, idle = windows.cpu_times()
+        # A build fails when the system can promise no more memory, which may come before the physical
+        # memory is full.
+        return Reading(clock(), busy, idle, max(windows.memory()))
     return _read_macos(clock()) if MACOS else _read_linux(clock())
 
 
 def boot_id() -> str:
+    if sys.platform == "win32":
+        return windows.boot_time()
     if MACOS:
         value, size = ctypes.create_string_buffer(64), ctypes.c_size_t(64)
         if _libc.sysctlbyname(b"kern.bootsessionuuid", value, ctypes.byref(size), None, 0) != 0:
@@ -152,6 +163,8 @@ def boot_id() -> str:
 
 
 def on_battery() -> bool:
+    if sys.platform == "win32":
+        return windows.on_battery()
     if MACOS:
         try:
             out = subprocess.run(["/usr/bin/pmset", "-g", "batt"], stdout=subprocess.PIPE, text=True).stdout
@@ -174,9 +187,16 @@ def on_battery() -> bool:
 
 # Tests: a file with "<cpu> <memory> [battery]".
 
-def read_fake(path: str, previous: Optional[Reading], now: float) -> Reading:
+def _fake(path: str) -> str:
+    if sys.platform == "win32":
+        with windows.open_shared(path) as f:
+            return f.read()
     with open(path) as f:
-        cpu, mem = (float(v) for v in re.findall(r"[\d.]+", f.read())[:2])
+        return f.read()
+
+
+def read_fake(path: str, previous: Optional[Reading], now: float) -> Reading:
+    cpu, mem = (float(v) for v in re.findall(r"[\d.]+", _fake(path))[:2])
     if previous is None:
         return Reading(now, 0.0, 0.0, mem)
     span = now - previous.t
@@ -184,5 +204,4 @@ def read_fake(path: str, previous: Optional[Reading], now: float) -> Reading:
 
 
 def fake_battery(path: str) -> bool:
-    with open(path) as f:
-        return "battery" in f.read()
+    return "battery" in _fake(path)

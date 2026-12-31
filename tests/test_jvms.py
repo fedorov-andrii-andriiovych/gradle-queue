@@ -8,7 +8,9 @@ import time
 import unittest
 from unittest import mock
 
-from gradle_queue import jvms, procs
+from gradle_queue import jvms, procs, windows
+
+from .harness import WINDOWS, program
 
 
 class MainClassTest(unittest.TestCase):
@@ -47,12 +49,9 @@ class DumpTest(unittest.TestCase):
         self.addCleanup(p.kill)
         return procs.table()[p.pid]._replace(name="java")
 
-    def jcmd(self, script):
-        path = os.path.join(self.tmp, "bin", "jcmd")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
-            f.write(f"#!/bin/sh\n{script}\n")
-        os.chmod(path, 0o755)
+    def jcmd(self, script, py=""):
+        """`py`: the same in Python, for Windows."""
+        return program(os.path.join(self.tmp, "bin", "jcmd"), script, py)
 
     def dump(self, processes=None, stop=lambda: False):
         log = io.BytesIO()
@@ -60,14 +59,14 @@ class DumpTest(unittest.TestCase):
         return log.getvalue().decode()
 
     def test_every_jvm_is_asked_for_its_threads_and_its_memory(self):
-        self.jcmd('echo "answer to $*"')
+        self.jcmd('echo "answer to $*"', 'print("answer to", *sys.argv[1:])')
         out = self.dump()
         for p in self.jvms:
             self.assertIn(f"answer to {p.pid} Thread.print\n", out)
             self.assertIn(f"answer to {p.pid} GC.heap_info\n", out)
 
     def test_other_programs_are_left_alone(self):
-        self.jcmd('echo "answer to $*"')
+        self.jcmd('echo "answer to $*"', 'print("answer to", *sys.argv[1:])')
         out = self.dump([self.jvms[0]._replace(name="node")])
         self.assertNotIn("answer", out)
         self.assertIn("no JVM", out)
@@ -76,7 +75,11 @@ class DumpTest(unittest.TestCase):
         stuck, fine = self.jvms
         # The child of the script keeps the output open, as the real jcmd behind a wrapper would.
         child = f"/bin/sleep 61.{os.getpid()}"
-        self.jcmd(f'echo "half of $*"; if [ "$1" = {stuck.pid} ]; then {child}; fi')
+        mark = f"child-of-{os.getpid()}"
+        self.jcmd(f'echo "half of $*"; if [ "$1" = {stuck.pid} ]; then {child}; fi',
+                  'print("half of", *sys.argv[1:], flush=True)\n'
+                  f'if sys.argv[1] == "{stuck.pid}":\n'
+                  f'    subprocess.run([sys.executable, "-c", "import time; time.sleep(61)", "{mark}"])')
         began = time.monotonic()
         with mock.patch.object(jvms, "ANSWER_SECONDS", 2):
             out = self.dump()
@@ -84,11 +87,15 @@ class DumpTest(unittest.TestCase):
         self.assertIn(f"half of {stuck.pid} Thread.print", out)
         self.assertRegex(out, rf"\({stuck.pid}\) gave no answer to Thread.print in 2 seconds")
         self.assertIn(f"half of {fine.pid} GC.heap_info", out)
+        if WINDOWS:
+            left = [p.pid for p in procs.table().values() if mark in windows.command_line(p.pid)]
+            self.assertEqual(left, [], "the child of the script still runs")
+            return
         everything = subprocess.run(["/bin/ps", "-axo", "args="], capture_output=True, text=True).stdout.splitlines()
         self.assertFalse(child in everything, "the child of the script still runs")
 
     def test_it_can_be_interrupted(self):
-        self.jcmd("/bin/sleep 60")
+        self.jcmd("/bin/sleep 60", "time.sleep(60)")
         began = time.monotonic()
         out = self.dump(stop=lambda: time.monotonic() - began > 0.5)
         self.assertLess(time.monotonic() - began, 5)
@@ -98,28 +105,35 @@ class DumpTest(unittest.TestCase):
         self.assertEqual(self.dump().count("there is no jcmd"), 2)
 
     def test_a_jcmd_that_cannot_be_started(self):
-        self.jcmd("")
-        with open(os.path.join(self.tmp, "bin", "jcmd"), "w") as f:
+        os.mkdir(os.path.join(self.tmp, "bin"))
+        with open(os.path.join(self.tmp, "bin", "jcmd.exe" if WINDOWS else "jcmd"), "w") as f:
             f.write("#!/none/such\n")
+        if not WINDOWS:
+            os.chmod(f.name, 0o755)
         self.assertIn("could not start", self.dump())
 
     def test_the_jcmd_of_the_jvm_itself_comes_first(self):
-        self.jcmd("")
+        of_java_home = self.jcmd("")
         own = os.path.join(self.tmp, "own")
         os.mkdir(own)
-        for name in ("java", "jcmd"):
-            os.close(os.open(os.path.join(own, name), os.O_CREAT, 0o755))
-        os.symlink(os.path.join(own, "java"), os.path.join(self.tmp, "java"))
-        self.assertEqual(jvms.find_jcmd(os.path.join(self.tmp, "java")), os.path.join(own, "jcmd"))
-        os.unlink(os.path.join(own, "jcmd"))
-        self.assertEqual(jvms.find_jcmd(os.path.join(own, "java")), os.path.join(self.tmp, "bin", "jcmd"))
+        java, jcmd = (os.path.join(own, name + (".exe" if WINDOWS else "")) for name in ("java", "jcmd"))
+        for path in (java, jcmd):
+            os.close(os.open(path, os.O_CREAT, 0o755))
+        try:
+            os.symlink(java, os.path.join(self.tmp, "java"))
+        except OSError:  # Windows, without the right to make links
+            self.assertEqual(jvms.find_jcmd(java), jcmd)
+        else:
+            self.assertEqual(jvms.find_jcmd(os.path.join(self.tmp, "java")), jcmd)
+        os.unlink(jcmd)
+        self.assertEqual(jvms.find_jcmd(java), of_java_home)
         with mock.patch.dict(os.environ, {"JAVA_HOME": "", "PATH": os.path.join(self.tmp, "bin")}):
-            self.assertEqual(jvms.find_jcmd(""), os.path.join(self.tmp, "bin", "jcmd"))
+            self.assertEqual(os.path.normcase(jvms.find_jcmd("")), os.path.normcase(of_java_home))
 
     def test_a_jvm_that_has_just_ended(self):
         p = subprocess.Popen([sys.executable, "-c", ""])
         gone = procs.table().get(p.pid) or self.jvms[0]._replace(pid=p.pid)
         p.wait()
-        self.jcmd('echo "no process $1"; exit 1')
+        self.jcmd('echo "no process $1"; exit 1', 'print("no process", sys.argv[1])\nsys.exit(1)')
         with contextlib.suppress(ProcessLookupError):
             self.assertIn(f"no process {p.pid}", self.dump([gone._replace(name="java")]))

@@ -3,7 +3,10 @@
 import json
 import os
 import re
+import sys
 from typing import List, NamedTuple, Optional
+
+from . import windows
 
 
 class ConfigError(Exception):
@@ -62,7 +65,10 @@ class Config(NamedTuple):
         if cores is None:
             cores = os.cpu_count() or 1
         if ram_gb is None:
-            ram_gb = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2**30
+            if sys.platform == "win32":
+                ram_gb = windows.physical_memory() // 2**30
+            else:
+                ram_gb = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2**30
         config = cls.defaults(cores, ram_gb)
         try:
             with open(path, encoding="utf-8") as f:

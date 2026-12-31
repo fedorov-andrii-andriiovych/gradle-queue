@@ -1,5 +1,6 @@
 import contextlib
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -7,7 +8,9 @@ import tempfile
 import time
 import unittest
 
-from gradle_queue import procs
+from gradle_queue import procs, windows
+
+from .harness import BARE, WINDOWS, posix
 
 PY = sys.executable
 SLEEP = "import time; time.sleep(60)"
@@ -17,19 +20,34 @@ class ProcsTest(unittest.TestCase):
     def setUp(self):
         self.token = f"test-{os.getpid()}-{time.time_ns()}"
         self.started = []
+        # On Windows: what the supervisor of a job makes for its command.
+        self.job = windows.create_job(procs.job_name(self.token)) if WINDOWS else 0
 
     def tearDown(self):
+        if WINDOWS:
+            windows.terminate_job(self.job)
+            windows.close_handle(self.job)
         for p in self.started:
-            with contextlib.suppress(ProcessLookupError, PermissionError):  # macOS: EPERM for a zombie
-                os.killpg(p.pid, signal.SIGKILL)
+            if WINDOWS:
+                p.kill()
+            else:
+                with contextlib.suppress(ProcessLookupError, PermissionError):  # macOS: EPERM for a zombie
+                    os.killpg(p.pid, signal.SIGKILL)
             p.wait()
 
     def spawn(self, code, *args, token=True, **kw):
         env = dict(os.environ)
         if token:
             env[procs.TOKEN_ENV] = self.token
-        p = subprocess.Popen([PY, "-c", code, *args], env=env, start_new_session=True,
-                             **{"stdout": subprocess.DEVNULL, **kw})
+        if WINDOWS:
+            p = subprocess.Popen([PY, "-c", code, *args], env=env, creationflags=windows.SUSPENDED,
+                                 **{"stdout": subprocess.DEVNULL, **kw})
+            if token:
+                windows.assign(self.job, int(p._handle))
+            windows.resume_handle(int(p._handle))
+        else:
+            p = subprocess.Popen([PY, "-c", code, *args], env=env, start_new_session=True,
+                                 **{"stdout": subprocess.DEVNULL, **kw})
         self.started.append(p)
         return p
 
@@ -46,7 +64,7 @@ class ProcsTest(unittest.TestCase):
 
     def test_finds_the_process_and_its_children(self):
         code = ("import subprocess, sys, time\n"
-                f"subprocess.Popen([sys.executable, '-c', {SLEEP!r}], env={{}})\n"
+                f"subprocess.Popen([sys.executable, '-c', {SLEEP!r}], env={BARE})\n"
                 "time.sleep(60)")
         p = self.spawn(code)
         self.wait_for(lambda: len(self.members()) == 2)
@@ -57,7 +75,7 @@ class ProcsTest(unittest.TestCase):
         self.wait_for(lambda: procs.arguments(p.pid)[3:] == ["one two", "ü", ""])
         # Python may start itself once more under another path.
         self.wait_for(lambda: procs.program(p.pid) == procs.program(os.getpid()) != "")
-        gone = subprocess.Popen(["true"])
+        gone = subprocess.Popen([PY, "-c", ""])
         gone.wait()
         self.assertEqual((procs.arguments(gone.pid), procs.program(gone.pid)), ([], ""))
 
@@ -69,7 +87,7 @@ class ProcsTest(unittest.TestCase):
 
     def test_an_orphan_without_the_token_is_found_through_what_was_known(self):
         code = ("import subprocess, sys, time\n"
-                f"subprocess.Popen([sys.executable, '-c', {SLEEP!r}], env={{}}, start_new_session=True)\n"
+                f"subprocess.Popen([sys.executable, '-c', {SLEEP!r}], env={BARE}, start_new_session=True)\n"
                 "time.sleep(60)")
         p = self.spawn(code)
         self.wait_for(lambda: len(self.members()) == 2)
@@ -77,7 +95,8 @@ class ProcsTest(unittest.TestCase):
         p.kill()
         p.wait()
         orphan = [m.pid for m in known if m.pid != p.pid]
-        self.assertEqual(self.members(), [])
+        # The job object of Windows still has it.
+        self.assertEqual([m.pid for m in self.members()], orphan if WINDOWS else [])
         self.assertEqual([m.pid for m in self.members(known)], orphan)
         procs.stop(self.token, known, (), grace=0)
         self.assertEqual(self.members(known), [])
@@ -92,10 +111,15 @@ class ProcsTest(unittest.TestCase):
     def test_a_shared_program_is_left_alone(self):
         with tempfile.TemporaryDirectory() as d:
             # The real one is a binary: a script would show up under the name of its interpreter.
-            adb = os.path.join(d, "adb")
-            os.symlink("/bin/sh", adb)
+            if WINDOWS:
+                adb = shutil.copy(os.environ["COMSPEC"], os.path.join(d, "adb.exe"))
+                call = "[sys.argv[1], '/d', '/c', 'ping -n 60 127.0.0.1 >nul & rem']"
+            else:
+                adb = os.path.join(d, "adb")
+                os.symlink("/bin/sh", adb)
+                call = "[sys.argv[1], '-c', 'sleep 60; :']"
             code = ("import subprocess, sys, time\n"
-                    "subprocess.Popen([sys.argv[1], '-c', 'sleep 60; :'], start_new_session=True)\n"
+                    f"subprocess.Popen({call}, start_new_session=True)\n"
                     "time.sleep(60)")
             p = self.spawn(code, adb)
             self.wait_for(lambda: len(self.members()) == 3)
@@ -116,23 +140,25 @@ class ProcsTest(unittest.TestCase):
     def test_stop_ends_a_paused_process_that_ignores_sigterm(self):
         code = "import signal, time; signal.signal(15, signal.SIG_IGN); print('up', flush=True); time.sleep(60)"
         p = self.spawn(code, stdout=subprocess.PIPE)
-        self.assertEqual(p.stdout.readline(), b"up\n")
+        self.assertEqual(p.stdout.readline().strip(), b"up")
         p.stdout.close()
         procs.pause(self.token, (), ())
         t = time.monotonic()
         procs.stop(self.token, (), (), grace=0.5)
-        self.assertEqual(p.wait(timeout=5), -signal.SIGKILL)
+        self.assertEqual(p.wait(timeout=5), 1 if WINDOWS else -signal.SIGKILL)
         self.assertLess(time.monotonic() - t, 5)
         self.assertEqual(self.members(), [])
 
+    @posix
     def test_stop_lets_a_process_clean_up(self):
         code = "import signal, sys, time; signal.signal(15, lambda *a: sys.exit(7)); print('up', flush=True); time.sleep(60)"
         p = self.spawn(code, stdout=subprocess.PIPE)
-        self.assertEqual(p.stdout.readline(), b"up\n")
+        self.assertEqual(p.stdout.readline().strip(), b"up")
         p.stdout.close()
         procs.stop(self.token, (), (), grace=5)
         self.assertEqual(p.wait(timeout=5), 7)
 
+    @posix
     def test_system_programs_are_found_through_the_group_of_the_command(self):
         # macOS hides the environment of its own programs, a shell for one.
         p = subprocess.Popen(["/bin/sh", "-c", "sleep 60 & exit 0"], start_new_session=True)
@@ -154,6 +180,12 @@ class ProcsTest(unittest.TestCase):
         p = self.spawn(code, stdout=subprocess.PIPE)
         self.addCleanup(p.stdout.close)
         other = int(p.stdout.readline())
+        if WINDOWS:
+            # It could not leave the job object, and whoever looks knows the supervisors of the other jobs.
+            self.wait_for(lambda: sum(q.ppid == other for q in procs.table().values()) == 1)
+            self.assertEqual(len(self.members()), 3)
+            self.assertEqual([m.pid for m in procs.members(self.token, (), (), apart=[other])], [p.pid])
+            return
         self.addCleanup(os.killpg, other, signal.SIGKILL)
         self.wait_for(lambda: sum(q.pgid == other for q in procs.table().values()) == 2)
         self.assertEqual([m.pid for m in self.members()], [p.pid])

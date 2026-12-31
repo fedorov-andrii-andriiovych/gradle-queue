@@ -2,7 +2,8 @@
 
 import argparse
 import contextlib
-import fcntl
+import errno
+import io
 import json
 import os
 import re
@@ -11,14 +12,17 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, NoReturn, Optional
+from typing import Any, Callable, Dict, List, NoReturn, Optional
 
-from . import __version__, install, procs
+from . import __version__, command, install, procs, windows
 from .config import Config, ConfigError
 from .decide import CANCELLED, FAILED, FINISHED, RUNNING, SUCCEEDED, Load, builds
-from .store import NoSuchJob, Record, Store, default_home, new_record, public, take_lock, view
+from .store import NoSuchJob, Record, Store, default_home, inherited, new_record, public, release, take_lock, view
 from .supervisor import GRACE_SECONDS, Supervisor, silent_minutes
 from .watch import Watcher
+
+if sys.platform == "darwin":
+    import fcntl
 
 USAGE, STILL_RUNNING, INTERRUPTED = 2, 75, 130
 
@@ -44,6 +48,11 @@ in `run` is killed, its job is cancelled; use `submit` for a build that should o
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    if sys.platform == "win32":
+        # A pipe would get the code page of the system, which lacks most letters. A console takes them all.
+        for stream in (sys.stdout, sys.stderr):
+            if isinstance(stream, io.TextIOWrapper) and not stream.isatty():
+                stream.reconfigure(encoding="utf-8")
     args = _parser().parse_args(argv)
     try:
         return args.do(args)
@@ -51,7 +60,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _error(str(e))
     except KeyboardInterrupt:
         return INTERRUPTED
-    except BrokenPipeError:
+    except OSError as e:
+        if not _nobody_reads(e):
+            raise
         # `gradleq status | head`
         os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
         return 0
@@ -124,7 +135,8 @@ def project_dir(cwd: str, command: List[str]) -> str:
         if value and os.path.isdir(os.path.join(cwd, value)):
             start = os.path.join(cwd, value)
     start = _true_case(os.path.realpath(start))
-    for marker in ("gradlew", "settings.gradle.kts", "settings.gradle"):
+    wrappers = ("gradlew", "gradlew.bat") if sys.platform == "win32" else ("gradlew",)
+    for marker in (*wrappers, "settings.gradle.kts", "settings.gradle"):
         d = start
         while True:
             if os.path.isfile(os.path.join(d, marker)):
@@ -184,12 +196,26 @@ def submit(store: Store, config: Config, args: argparse.Namespace, attached: boo
             with open(store.path(id, "supervisor.log"), "ab") as log:
                 open(store.path(id, "output.log"), "ab").close()
                 store.activate(record)
-                subprocess.Popen([sys.executable, os.path.realpath(sys.argv[0]), "_supervise", str(id)], cwd="/", env=env,
-                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, pass_fds=(alive,),
-                                 start_new_session=True)
+                _start_supervisor([sys.executable, os.path.realpath(sys.argv[0]), "_supervise", str(id)], env, log, alive)
         finally:
-            os.close(alive)
+            release(alive)
     return Submitted(id, client)
+
+
+def _start_supervisor(call: List[str], env: Dict[str, str], log: Any, alive: int) -> None:
+    """It outlives whoever submitted the job."""
+    always: Dict[str, Any] = {"cwd": os.path.abspath(os.sep), "env": env, "stdin": subprocess.DEVNULL, "stdout": log,
+                              "stderr": log, **inherited(alive)}
+    if sys.platform != "win32":
+        subprocess.Popen(call, start_new_session=True, **always)
+        return
+    try:
+        # Out of the job object of the caller: an agent's shell ends everything in its own when a command
+        # is over, and a build keeps what is in its own.
+        subprocess.Popen(call, creationflags=windows.DETACHED | windows.BREAKAWAY, **always)
+    except PermissionError:
+        _say("this shell does not let a job outlive it: the job ends with the command that started the shell")
+        subprocess.Popen(call, creationflags=windows.DETACHED, **always)
 
 
 def _check_command(args: argparse.Namespace) -> Optional[str]:
@@ -231,18 +257,28 @@ def _run(args: argparse.Namespace) -> int:
     def interrupted(sig: int, frame: object) -> NoReturn:
         raise KeyboardInterrupt
 
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signals = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, name)]
+    for sig in signals:
         signal.signal(sig, interrupted)
     try:
-        record = follow(store, job.id, tell=True)
+        record = follow(store, job.id, tell=True, alone=_caller_is_gone())
     except KeyboardInterrupt:
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        for sig in signals:
             signal.signal(sig, signal.SIG_IGN)
         cancel(store, [job.id])
         return INTERRUPTED
     if record["state"] != SUCCEEDED:
         _say(f"job {job.id} {record['state']}: {record['reason']}")
     return exit_code(record)
+
+
+def _caller_is_gone() -> Callable[[], bool]:
+    """On Windows gradleq is started by a launcher, gradleq.cmd or a shell, and whoever ends a command may
+    end only that. So a `run` whose parent is gone takes itself for killed."""
+    if sys.platform != "win32":
+        return lambda: False
+    parent = windows.parent_handle()
+    return (lambda: False) if parent is None else (lambda: not windows.is_alive(parent))
 
 
 def _run_inside(store: Store, config: Config, outer: Record, args: argparse.Namespace) -> int:
@@ -255,7 +291,8 @@ def _run_inside(store: Store, config: Config, outer: Record, args: argparse.Name
         with store.lock():
             fd = store.hold_dir(dir)
         if fd is not None:
-            os.set_inheritable(fd, True)  # the lock lives as long as the command
+            if sys.platform != "win32":
+                os.set_inheritable(fd, True)  # the lock lives as long as the command
             break
         if said_at is None or time.monotonic() - said_at >= every:
             _say(f"another build is running in {dir}, waiting for it")
@@ -264,9 +301,15 @@ def _run_inside(store: Store, config: Config, outer: Record, args: argparse.Name
     env = {**caller_environment(), **{k: v for k, v in os.environ.items() if k.startswith("GRADLE_QUEUE")}}
     os.chdir(args.cwd)
     try:
+        if sys.platform == "win32":
+            # Windows has no exec: this process stays, with the lock, until the command has ended.
+            return subprocess.run(command.resolve(args.argv, args.cwd, env), env=env).returncode
         os.execvpe(args.argv[0], args.argv, env)
     except OSError as e:
         print(f"gradleq: could not start {args.argv[0]}: {e.strerror}", file=sys.stderr)
+        return 127
+    except command.CannotStart as e:
+        print(f"gradleq: {e}", file=sys.stderr)
         return 127
 
 
@@ -287,8 +330,9 @@ def exit_code(record: Record) -> int:
     return 1 if record["exit_code"] is None else record["exit_code"]
 
 
-def follow(store: Store, id: int, tell: bool) -> Record:
-    """Copy the output to stdout until the job ends. `tell`: say on stderr what it waits for."""
+def follow(store: Store, id: int, tell: bool, alone: Callable[[], bool] = lambda: False) -> Record:
+    """Copy the output to stdout until the job ends. `tell`: say on stderr what it waits for. `alone`: is
+    whoever started this command gone? Then it ends like one that was interrupted."""
     said, said_at, reaped, writing = "", 0.0, time.monotonic(), True
     with open(store.path(id, "output.log"), "rb") as log:
         while True:
@@ -300,12 +344,16 @@ def follow(store: Store, id: int, tell: bool) -> Record:
                 try:
                     sys.stdout.buffer.write(chunk)
                     sys.stdout.buffer.flush()
-                except BrokenPipeError:
+                except OSError as e:
+                    if not _nobody_reads(e):
+                        raise
                     # `| head`: like Gradle itself, the build goes on without a reader.
                     writing = False
                     os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
             if record["state"] in FINISHED:
                 return record
+            if alone():
+                raise KeyboardInterrupt
             now = time.monotonic()
             # The reader is an agent that pays for every line: a new percentage is no news. A line now and
             # then tells that this is not a hang.
@@ -320,6 +368,13 @@ def follow(store: Store, id: int, tell: bool) -> Record:
                 reaped = now
                 _reap(store)
             time.sleep(0.5)
+
+
+def _nobody_reads(e: OSError) -> bool:
+    """A pipe whose reader is gone. For a write to one Windows says "invalid argument", with no error of its own."""
+    if isinstance(e, BrokenPipeError):
+        return True
+    return sys.platform == "win32" and e.errno == errno.EINVAL and getattr(e, "winerror", None) is None
 
 
 def _reap(store: Store) -> None:
@@ -495,7 +550,7 @@ def _age(r: Record) -> str:
 
 def _home(path: str) -> str:
     home = os.path.expanduser("~")
-    return "~" + path[len(home):] if path.startswith(home + "/") else path
+    return "~" + path[len(home):] if path.startswith(home + os.sep) else path
 
 
 def _shorten(text: str, width: int, end: bool = True) -> str:

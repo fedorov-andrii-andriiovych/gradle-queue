@@ -44,12 +44,13 @@ class PauseTest(QueueCase):
                 s.sendto(b"ping", ("127.0.0.1", port))
                 self.assertEqual(s.recvfrom(9)[0], b"ping")
         self.assertEqual(self.state(b), "paused")
-        # It is still a pause: asleep nearly all the time.
+        # It is still a pause: asleep nearly all the time. Over several of its moments awake: one of them
+        # takes long on a computer that is busy.
         asleep = 0
-        for _ in range(20):
+        for _ in range(60):
             asleep += all(p.stopped for p in self.living(b))
             time.sleep(0.13)
-        self.assertGreater(asleep, 14)
+        self.assertGreater(asleep, 44)
 
     def test_a_paused_build_that_uses_the_queue_does_not_block_it(self):
         code = ("import sys, time; sys.path.insert(0, sys.argv[1])\n"

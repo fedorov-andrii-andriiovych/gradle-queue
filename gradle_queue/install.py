@@ -3,7 +3,8 @@
 import os
 import re
 import shutil
-from typing import IO, List, NamedTuple, Optional
+import sys
+from typing import IO, List, NamedTuple, Optional, Tuple
 
 from .config import Config
 
@@ -52,10 +53,18 @@ class Change(NamedTuple):
 def plan(config: Config, agents: bool, bin_dir: str) -> List[Change]:
     link, guard = _link_path(bin_dir), _guard_path()
     changes = []
-    if os.path.lexists(link) and not _is_our_link(link):
-        raise SetupError(f"{link} exists and is not from gradle-queue: move it away first")
-    if not (os.path.islink(link) and os.readlink(link) == LAUNCHER):
-        changes.append(Change(link, link=LAUNCHER))
+    if sys.platform == "win32":
+        for path, text in _launchers(bin_dir):
+            old = _read(path)
+            if old is not None and MARK not in old:
+                raise SetupError(f"{path} exists and is not from gradle-queue: move it away first")
+            if old != text:
+                changes.append(Change(path, text))
+    else:
+        if os.path.lexists(link) and not _is_our_link(link):
+            raise SetupError(f"{link} exists and is not from gradle-queue: move it away first")
+        if not (os.path.islink(link) and os.readlink(link) == LAUNCHER):
+            changes.append(Change(link, link=LAUNCHER))
     old = _read(guard)
     if old is not None and MARK not in old:
         raise SetupError(f"{guard} exists and is not from gradle-queue: move it away first")
@@ -78,7 +87,9 @@ def plan(config: Config, agents: bool, bin_dir: str) -> List[Change]:
 def plan_removal(bin_dir: str) -> List[Change]:
     link, guard = _link_path(bin_dir), _guard_path()
     changes = []
-    if os.path.lexists(link) and _is_our_link(link):
+    if sys.platform == "win32":
+        changes += [Change(path) for path, _ in _launchers(bin_dir) if MARK in (_read(path) or "")]
+    elif os.path.lexists(link) and _is_our_link(link):
         changes.append(Change(link))
     if MARK in (_read(guard) or ""):
         changes.append(Change(guard))
@@ -135,21 +146,39 @@ def setup(config: Config, agents: bool, remove: bool, check: bool, bin_dir: str)
 
 
 def on_path(bin_dir: str) -> bool:
-    want = os.path.realpath(os.path.expanduser(bin_dir))
-    return any(os.path.realpath(d) == want for d in os.environ.get("PATH", "").split(os.pathsep) if d)
+    want = os.path.normcase(os.path.realpath(os.path.expanduser(bin_dir)))
+    return any(os.path.normcase(os.path.realpath(d)) == want for d in os.environ.get("PATH", "").split(os.pathsep) if d)
 
 
 def _link_path(bin_dir: str) -> str:
     return os.path.join(os.path.abspath(os.path.expanduser(bin_dir)), "gradleq")
 
 
+def _launchers(bin_dir: str) -> List[Tuple[str, str]]:
+    """Windows starts no program through a link without special rights, so the command is two small files:
+    gradleq.cmd for cmd.exe and PowerShell, gradleq for a POSIX shell such as that of Git. They name the
+    Python that ran the setup."""
+    link, note = _link_path(bin_dir), f"{MARK}: written by `gradleq setup`, removed by `gradleq setup --remove`."
+    python, launcher = sys.executable, LAUNCHER
+    return [(link + ".cmd", f'@echo off\r\nrem {note}\r\n"{python}" "{launcher}" %*\r\n'),
+            (link, f"#!/bin/sh\n# {note}\nexec '{_slashes(python)}' '{_slashes(launcher)}' \"$@\"\n")]
+
+
+def _slashes(path: str) -> str:
+    return path.replace("\\", "/")
+
+
 def _guard_path() -> str:
-    gradle = os.environ.get("GRADLE_USER_HOME") or os.path.expanduser("~/.gradle")
+    gradle = os.environ.get("GRADLE_USER_HOME") or _home("~/.gradle")
     return os.path.join(gradle, "init.d", "gradle-queue.init.gradle")
 
 
 def _agent_files() -> List[str]:
-    return [os.path.join(os.path.expanduser(d), name) for d, name in AGENT_FILES if os.path.isdir(os.path.expanduser(d))]
+    return [os.path.join(_home(d), name) for d, name in AGENT_FILES if os.path.isdir(_home(d))]
+
+
+def _home(path: str) -> str:
+    return os.path.normpath(os.path.expanduser(path))
 
 
 def _is_our_link(path: str) -> bool:
